@@ -1,0 +1,497 @@
+name: Build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+      - name: Dosyalari yaz
+        run: |
+          mkdir -p app/src/main/java/com/korsmp/ceviri
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "RobloxCeviri"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.korsmp.ceviri'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.korsmp.ceviri'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.12.0'
+              implementation 'com.google.mlkit:text-recognition:16.0.0'
+              implementation 'com.google.mlkit:translate:17.0.2'
+              implementation 'com.google.mlkit:language-id:17.0.5'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <application android:label="Roblox Çeviri" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".CeviriService" android:exported="false" android:foregroundServiceType="mediaProjection"/>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/korsmp/ceviri/MainActivity.kt <<'EOF'
+          package com.korsmp.ceviri
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.gravity = Gravity.CENTER
+                  root.setPadding(48, 48, 48, 48)
+                  val info = TextView(this)
+                  info.text = "Roblox Çeviri\n\nBAŞLAT'a bas, izinleri ver, sonra Roblox'a geç. İngilizce yazılar otomatik Türkçe olur.\n\nİlk açılışta çeviri dosyası iner, internet açık olsun."
+                  info.textSize = 18f
+                  val start = Button(this)
+                  start.text = "BAŞLAT"
+                  start.setOnClickListener { baslat() }
+                  val stop = Button(this)
+                  stop.text = "DURDUR"
+                  stop.setOnClickListener {
+                      startService(Intent(this, CeviriService::class.java).setAction(CeviriService.ACTION_STOP))
+                  }
+                  root.addView(info)
+                  root.addView(start)
+                  root.addView(stop)
+                  setContentView(root)
+              }
+
+              private fun baslat() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      return
+                  }
+                  val m = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(m.createScreenCaptureIntent(), 1001)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1001 && resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, CeviriService::class.java)
+                      i.action = CeviriService.ACTION_START
+                      i.putExtra("code", resultCode)
+                      i.putExtra("data", data)
+                      ContextCompat.startForegroundService(this, i)
+                      moveTaskToBack(true)
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/korsmp/ceviri/OverlayView.kt <<'EOF'
+          package com.korsmp.ceviri
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.Rect
+          import android.graphics.RectF
+          import android.text.Layout
+          import android.text.StaticLayout
+          import android.text.TextPaint
+          import android.view.View
+
+          data class Item(val rect: Rect, val bg: Int, val fg: Int, val text: String, val lines: Int)
+
+          class OverlayView(c: Context) : View(c) {
+              private var items: List<Item> = emptyList()
+              private val bgp = Paint()
+              private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
+              private val loc = IntArray(2)
+
+              fun setItems(l: List<Item>) {
+                  items = l
+                  invalidate()
+              }
+
+              override fun onDraw(c: Canvas) {
+                  getLocationOnScreen(loc)
+                  c.translate(-loc[0].toFloat(), -loc[1].toFloat())
+                  for (i in items) {
+                      val pad = 4
+                      val r = RectF((i.rect.left - pad).toFloat(), (i.rect.top - pad).toFloat(), (i.rect.right + pad).toFloat(), (i.rect.bottom + pad).toFloat())
+                      bgp.color = i.bg
+                      c.drawRoundRect(r, 6f, 6f, bgp)
+                      tp.color = i.fg
+                      val w = r.width().toInt().coerceAtLeast(40)
+                      var size = (i.rect.height() / i.lines * 0.8f).coerceIn(14f, 90f)
+                      var lay: StaticLayout
+                      do {
+                          tp.textSize = size
+                          lay = StaticLayout.Builder.obtain(i.text, 0, i.text.length, tp, w)
+                              .setAlignment(Layout.Alignment.ALIGN_NORMAL).build()
+                          val fits = lay.height <= r.height() || size <= 13f
+                          if (!fits) size -= 2f
+                      } while (!fits)
+                      c.save()
+                      c.clipRect(r)
+                      c.translate(r.left, r.top)
+                      lay.draw(c)
+                      c.restore()
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/korsmp/ceviri/CeviriService.kt <<'EOF'
+          package com.korsmp.ceviri
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.util.DisplayMetrics
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Toast
+          import com.google.mlkit.common.model.DownloadConditions
+          import com.google.mlkit.nl.languageid.LanguageIdentification
+          import com.google.mlkit.nl.translate.TranslateLanguage
+          import com.google.mlkit.nl.translate.Translation
+          import com.google.mlkit.nl.translate.TranslatorOptions
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.Text
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+          class CeviriService : Service() {
+              companion object {
+                  const val ACTION_START = "start"
+                  const val ACTION_STOP = "stop"
+                  const val INTERVAL = 3000L
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private var projection: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var vd: VirtualDisplay? = null
+              private var overlay: OverlayView? = null
+              private var wm: WindowManager? = null
+              private var capW = 0
+              private var capH = 0
+              private var ready = false
+              private var busy = false
+              private var started = false
+              private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              private val langId = LanguageIdentification.getClient()
+              private val translator = Translation.getClient(
+                  TranslatorOptions.Builder()
+                      .setSourceLanguage(TranslateLanguage.ENGLISH)
+                      .setTargetLanguage(TranslateLanguage.TURKISH)
+                      .build()
+              )
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent == null || intent.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (started) return START_NOT_STICKY
+                  started = true
+                  startFg()
+                  val code = intent.getIntExtra("code", 0)
+                  @Suppress("DEPRECATION")
+                  val data: Intent? = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra("data", Intent::class.java) else intent.getParcelableExtra("data")
+                  if (data == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  projection = mpm.getMediaProjection(code, data)
+                  projection?.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          handler.post { stopSelf() }
+                      }
+                  }, handler)
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  overlay = OverlayView(this)
+                  val lp = WindowManager.LayoutParams(
+                      -1, -1,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.alpha = 0.8f
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                  }
+                  try {
+                      wm!!.addView(overlay, lp)
+                  } catch (e: Exception) {
+                      toast("Üstte gösterme izni yok")
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  toast("Çeviri dosyası hazırlanıyor...")
+                  translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                      .addOnSuccessListener {
+                          ready = true
+                          toast("Hazır! Roblox'a geçebilirsin")
+                      }
+                      .addOnFailureListener {
+                          toast("İndirme olmadı, interneti kontrol et")
+                          stopSelf()
+                      }
+                  handler.postDelayed(tick, INTERVAL)
+                  return START_NOT_STICKY
+              }
+
+              private fun startFg() {
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(NotificationChannel("ceviri", "Çeviri", NotificationManager.IMPORTANCE_LOW))
+                  }
+                  val stopPi = PendingIntent.getService(
+                      this, 0,
+                      Intent(this, CeviriService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, "ceviri") else Notification.Builder(this)
+                  @Suppress("DEPRECATION")
+                  val n = b.setContentTitle("Roblox Çeviri çalışıyor")
+                      .setSmallIcon(android.R.drawable.ic_dialog_info)
+                      .addAction(android.R.drawable.ic_delete, "DURDUR", stopPi)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } else {
+                      startForeground(1, n)
+                  }
+              }
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      if (!started) return
+                      if (ready && !busy) startCycle()
+                      handler.postDelayed(this, INTERVAL)
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun ensureCapture() {
+                  val p = projection ?: return
+                  val dm = DisplayMetrics()
+                  wm!!.defaultDisplay.getRealMetrics(dm)
+                  val w = dm.widthPixels
+                  val h = dm.heightPixels
+                  if (reader == null || w != capW || h != capH) {
+                      val nr = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                      if (vd == null) {
+                          vd = p.createVirtualDisplay("ceviri", w, h, dm.densityDpi,
+                              DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, nr.surface, null, handler)
+                      } else {
+                          vd!!.resize(w, h, dm.densityDpi)
+                          vd!!.surface = nr.surface
+                      }
+                      reader?.close()
+                      reader = nr
+                      capW = w
+                      capH = h
+                  }
+              }
+
+              private fun startCycle() {
+                  busy = true
+                  try {
+                      ensureCapture()
+                  } catch (e: Exception) {
+                      busy = false
+                      return
+                  }
+                  overlay?.visibility = View.INVISIBLE
+                  handler.postDelayed({ grabAndRead() }, 350)
+              }
+
+              private fun grab(): Bitmap? {
+                  val img = reader?.acquireLatestImage() ?: return null
+                  try {
+                      val pl = img.planes[0]
+                      val rowPad = pl.rowStride - pl.pixelStride * img.width
+                      val full = Bitmap.createBitmap(img.width + rowPad / pl.pixelStride, img.height, Bitmap.Config.ARGB_8888)
+                      full.copyPixelsFromBuffer(pl.buffer)
+                      if (rowPad == 0) return full
+                      val c = Bitmap.createBitmap(full, 0, 0, img.width, img.height)
+                      full.recycle()
+                      return c
+                  } finally {
+                      img.close()
+                  }
+              }
+
+              private fun grabAndRead() {
+                  val bmp = grab()
+                  overlay?.visibility = View.VISIBLE
+                  if (bmp == null || !started) {
+                      busy = false
+                      return
+                  }
+                  recognizer.process(InputImage.fromBitmap(bmp, 0))
+                      .addOnSuccessListener { text ->
+                          val blocks = text.textBlocks
+                              .filter { it.boundingBox != null && it.text.count { ch -> ch.isLetter() } >= 3 }
+                              .take(12)
+                          translateAll(bmp, blocks)
+                      }
+                      .addOnFailureListener {
+                          bmp.recycle()
+                          busy = false
+                      }
+              }
+
+              private fun translateAll(bmp: Bitmap, blocks: List<Text.TextBlock>) {
+                  val items = ArrayList<Item>()
+                  fun next(i: Int) {
+                      if (!started) {
+                          bmp.recycle()
+                          return
+                      }
+                      if (i >= blocks.size) {
+                          overlay?.setItems(items)
+                          bmp.recycle()
+                          busy = false
+                          return
+                      }
+                      val b = blocks[i]
+                      val src = b.text.replace("\n", " ").trim()
+   langId.identifyLanguage(src)
+                          .addOnSuccessListener { lang ->
+                              if (lang == "en") {
+                                  translator.translate(src)
+                                      .addOnSuccessListener { tr ->
+                                          items.add(makeItem(bmp, b, tr))
+                                          next(i + 1)
+                                      }
+                                      .addOnFailureListener { next(i + 1) }
+                              } else {
+                                  next(i + 1)
+                              }
+                          }
+                          .addOnFailureListener { next(i + 1) }
+                  }
+                  next(0)
+              }
+
+              private fun makeItem(bmp: Bitmap, b: Text.TextBlock, tr: String): Item {
+                  val r = b.boundingBox!!
+                  val x = (r.left + 3).coerceIn(0, bmp.width - 1)
+                  val y = (r.top + 3).coerceIn(0, bmp.height - 1)
+                  val bg = bmp.getPixel(x, y) or 0xFF000000.toInt()
+                  val lum = (Color.red(bg) * 299 + Color.green(bg) * 587 + Color.blue(bg) * 114) / 1000
+                  val fg = if (lum > 140) Color.BLACK else Color.WHITE
+                  return Item(Rect(r), bg, fg, tr, b.lines.size.coerceAtLeast(1))
+              }
+
+              override fun onDestroy() {
+                  started = false
+                  handler.removeCallbacksAndMessages(null)
+                  try {
+                      overlay?.let { wm?.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  vd?.release()
+                  reader?.close()
+                  projection?.stop()
+                  recognizer.close()
+                  translator.close()
+                  langId.close()
+                  super.onDestroy()
+              }
+          }
+          EOF
+      - name: Derle
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RobloxCeviri-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
