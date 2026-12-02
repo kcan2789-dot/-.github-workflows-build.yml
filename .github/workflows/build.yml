@@ -443,8 +443,8 @@ jobs:
                           return
                       }
                       val b = blocks[i]
-                      val src = b.text.replace("\n", " ").trim()
-   langId.identifyLanguage(src)
+                      val src = b.text.replace("\n", " ").trim(
+                      langId.identifyLanguage(src)
                           .addOnSuccessListener { lang ->
                               if (lang == "en") {
                                   translator.translate(src)
